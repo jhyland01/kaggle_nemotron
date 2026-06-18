@@ -197,6 +197,7 @@ The 52 layers follow a repeating pattern (from Figure 2): Mamba layers interleav
 - **Prompt sensitivity**: NVIDIA found Nemotron 3 Nano has low prompt sensitivity (std < 1 across benchmarks) — prompt engineering may have diminishing returns vs. data quality
 - **RLVR/GRPO**: RL with verifiable rewards could significantly outperform SFT alone (NVIDIA showed RLVR surpassed heavily fine-tuned SFT). We already have deterministic solvers for 4/6 puzzle types that could serve as reward verifiers. See §8 below.
 - **DPO**: Even minimal DPO (50 steps, 10k samples) gave meaningful accuracy improvements — could be a cheap add-on after SFT
+- **Simple Self-Distillation (SSD)**: See §9 below — a complementary post-training approach that requires no verifier, teacher, or RL
 
 ---
 
@@ -287,4 +288,187 @@ We already have deterministic solvers for 4/6 puzzle types (gravity, unit conver
 1. `GRPO_MAX_COMPLETION`: 256 → 512 (fix truncation before `\boxed{}`)
 2. `mask_truncated_completions=True` (exclude truncated completions from loss)
 3. Added post-SFT sanity check cell (generates 3 sample completions, checks `\boxed{}` presence)
+
+---
+
+## 9. Simple Self-Distillation (SSD) for Code/Reasoning Generation
+
+> Source: [Embarrassingly Simple Self-Distillation Improves Code Generation (arXiv:2604.01193)](https://arxiv.org/abs/2604.01193) — Apple, Apr 2026
+> Code: [github.com/apple/ml-ssd](https://github.com/apple/ml-ssd) | TRL trainer: [SSDTrainer](https://huggingface.co/docs/trl/main/en/ssd_trainer)
+
+### TL;DR
+Sample solutions from a frozen LLM at elevated temperature + truncation, then SFT on those raw (unverified) samples. No teacher, no verifier, no RL, no execution. Improves Qwen3-30B-Instruct from 42.4% → 55.3% pass@1 on LiveCodeBench v6 (+30% relative), with largest gains on hard problems.
+
+### Method (3 steps)
+
+**Step 1 — Data synthesis.** Given frozen model $p_\theta$ and a set of prompts $\mathcal{X}$:
+$$y \sim \text{Decode}_{T_{\text{train}}, \rho_{\text{train}}}[p_\theta(\cdot \mid x)]$$
+- Sample $N$ solutions per prompt (N=1 suffices) at training-time temperature $T_{\text{train}}$ with top-k/top-p truncation $\rho_{\text{train}}$
+- **No correctness filtering** — raw, unverified outputs form $\mathcal{D}_{\text{SSD}}$
+- Only minimal syntactic filtering (remove empty responses, single-line stubs)
+
+**Step 2 — Training.** Standard SFT with cross-entropy loss on $\mathcal{D}_{\text{SSD}}$:
+$$\mathcal{L}(\theta) = -\mathbb{E}_{(x,y) \sim \mathcal{D}_{\text{SSD}}} \sum_{t=1}^{|y|} \log p_\theta(y_t \mid x, y_{<t})$$
+
+**Step 3 — Inference.** Deploy fine-tuned model with evaluation-time decoding $(T_{\text{eval}}, \rho_{\text{eval}})$.
+
+### Why It Works: The Precision-Exploration Conflict
+
+The key insight is that code generation has two types of token positions making **contradictory demands** on decoding temperature:
+
+| Position type | Character | Temperature need |
+|---|---|---|
+| **Lock** | Peaked distribution, one correct token + distractor tail (e.g., after `if n ==`) | Low $T$ to suppress distractors |
+| **Fork** | Spread distribution, multiple viable continuations (e.g., start of function body: for-loop vs recursion vs DP) | High $T$ to explore branches |
+
+A single global $T_{\text{eval}}$ must compromise — it can't simultaneously sharpen locks and diversify forks. SSD resolves this by **reshaping the model's distributions context-dependently**:
+
+- **At locks**: Support compression dominates — truncation during data generation removes the distractor tail, SFT learns to suppress it permanently. Lock becomes temperature-inert.
+- **At forks**: Within-support reshaping dominates — several plausible tokens survive truncation, and high $T_{\text{train}}$ flattens the head among those survivors (but can't reopen the discarded tail). Fork retains useful diversity.
+
+### Theoretical Decomposition (Eq. 4 of paper)
+
+The SSD loss decomposes into three terms:
+$$\mathcal{L}(\theta) = \underbrace{-\log \text{KeptMass}_\theta}_{\text{support compression}} + \underbrace{(1-T) H_{1/T}(p_\theta(\cdot \mid S))}_{\text{within-support reshaping}} + \underbrace{T \cdot \text{KL}(q \| p_{\theta,T}(\cdot \mid S))}_{\text{alignment to base model}} + \text{const}$$
+
+- **Support compression** ($-\log \text{KeptMass}$): Pushes probability mass onto the retained support $S$ (tokens that survived truncation). Directly suppresses tail logits — gradient for outside-support tokens is always positive, forcing logits downward.
+- **Within-support reshaping** (Rényi entropy $H_{1/T}$): For $T > 1$, coefficient $(1-T) < 0$ means minimizing loss **maximizes** Rényi entropy inside $S$ → smooths the head distribution. This is sub-Shannon (order $1/T < 1$), more sensitive to diffuse tails.
+- **KL alignment**: Prevents student from drifting too far from the base model's preferences on the retained set.
+
+Key theoretical result: **naive self-training (T=1, no truncation) is a fixed point** — the expected gradient is zero (probabilities sum to 1). SSD breaks this fixed point because temperature and truncation modify the target before optimization.
+
+### Why Decode-Only Tuning Can't Match SSD
+
+All global decode-only policies (any ordering of temperature → top-k → top-p) collapse to a **power transform on a prefix** of the frozen model's ranking (Proposition B.5). This imposes:
+- **Prefix rigidity**: Can't include a lower-ranked useful token without including all higher-ranked tokens (even distractors)
+- **Power rigidity**: All pairwise log-odds inside the kept support are scaled by the same global $\alpha = 1/T_{\text{eval}}$
+
+SSD changes the underlying distribution itself — cumulative curves, rankings, head-tail gaps can all shift context-dependently. The decoder then operates on different geometry.
+
+### Hyperparameter Interactions
+
+- **Effective temperature**: $T_{\text{eff}} = T_{\text{train}} \cdot T_{\text{eval}}$ governs performance when no truncation ($R^2 = 0.75$, peak near $T_{\text{eff}} \approx 1.2$)
+- **With truncation**: Performance ceiling rises; truncation adds a second improvement channel (support compression) on top of temperature composition. Optimal $T_{\text{eff}}$ shifts higher with more stringent truncation.
+- Best observed for Qwen3-30B-Instruct: $T_{\text{train}} = 1.6$, top-k=20, top-p=0.8, $T_{\text{eval}} = 0.9$
+
+### Practical Recipe Details
+
+| Setting | Value |
+|---|---|
+| Prompt source | ~10K deduped competitive programming problems (rSTARcoder seed subset) |
+| Samples per prompt | 1 |
+| Max seq length (generation) | 128K |
+| Optimizer | AdamW ($\beta_1=0.9$, $\beta_2=0.95$, wd=0.1) |
+| LR | 5e-6 → 1e-6 cosine decay |
+| Batch size | 32 |
+| Seq length (training) | 65,536 |
+| Iterations (instruct) | 2,500 (warmup 250) |
+| Iterations (thinking) | 300 (warmup 50) |
+| Hardware | 8×B200, EP=8 for MoE |
+
+### Results Across Models (LiveCodeBench v6 pass@1)
+
+| Model | Base | +SSD | Δ |
+|---|---|---|---|
+| Qwen3-30B-Instruct | 42.4% | 55.3% | +12.9pp |
+| Qwen3-4B-Instruct | — | — | +7.5pp |
+| Qwen3-30B-Thinking | — | — | +2.1pp |
+| Qwen3-4B-Thinking | — | — | +3.3pp |
+| Llama-3.1-8B-Instruct | — | — | +3.5pp |
+
+- Gains concentrate on **harder problems** (hard pass@1: +15.3pp for 30B-Instruct)
+- pass@5 gains **exceed** pass@1 gains → SSD preserves/improves diversity, not just sharpening
+- 30B models maintain out-of-domain performance (AIME, HumanEval, MMLU within ±2pp); smaller models show mixed transfer
+
+### Surprising Finding: Bad Data Still Works
+At $T_{\text{train}} = 2.0$ with no truncation, ~62% of outputs contain no extractable code (multilingual gibberish). SSD **still** improves to 48.1% pass@1 (+5.7pp) — the signal comes from distributional reshaping, not from training on correct programs. However, evaluation-time truncation ($\rho_{\text{eval}}$) becomes critical in this regime.
+
+### Relevance to This Competition
+- SSD is orthogonal to RL — could be applied as a **complementary post-training step** alongside or instead of SFT on teacher solutions
+- The competition uses **greedy decoding** ($T_{\text{eval}} = 0$), which collapses the $T_{\text{eff}}$ structure. SSD's main mechanism (enabling higher $T_{\text{eval}}$) wouldn't directly help here. However, the **support compression** effect (tail suppression) would still benefit greedy decoding by making the model more confident at lock positions.
+- The TRL `SSDTrainer` is now available if we want to experiment with this approach
+- For our puzzle domain: generating self-samples at elevated temperature and SFT-ing on them could sharpen the model's reasoning traces even without verified solutions
+
+---
+
+## 10. Winning Solution Analysis — SFT + Min-LogProb Objective (Score: 0.85)
+
+> Source: [Open Progress Prize Publication] — winner's writeup, Apr 2026
+
+### TL;DR
+**Pure SFT, no RL.** Deterministic chain-of-thought generated by code solvers, trained with objective of maximising minimum token log-prob. No reward model, no GRPO, no distillation. Scored 0.85 LB (targeted 0.877). Total training: ~27.85M tokens.
+
+### Core Insight
+At temperature 0 (greedy eval), you don't need RL — you just need the **most likely token at each position to be correct**. The training objective is therefore:
+
+$$\max_\theta \min_t \log p_\theta(y_t \mid x, y_{<t})$$
+
+i.e., maximise the **minimum log-probability** across all tokens in the trace. Any token below threshold ~0.69 nats risks being wrong at greedy decode.
+
+### Chain-of-Thought Design Principles
+1. **Deterministic** — one correct token sequence, designed so the model doesn't need to explore
+2. **Simple** — each token derived from as few sources as possible (e.g. decompose division into subtraction + addition steps)
+3. **Coverage** — iterate through all cases (e.g. all Wonderland words), not just stop at first match
+4. **Tokenization-aware** — avoid constructions where the model is bad at character-level operations
+5. **Within length limit** — full trace must fit in 7680 tokens
+6. **Generalizable** — avoid memorizing; watch for signs of overfitting
+
+**Non-goals:** diversity (temp=0 anyway), conciseness, error recovery/verification
+
+### Per-Category Solve Rates
+
+| Category | Solver | Target Accuracy |
+|---|---|---|
+| numeral | Full enumeration (Roman 1–100) | 100% |
+| gravity | g = 2d/t² → multi-step arithmetic | 100% |
+| unit_conversion | Ratio discovery → multi-step multiply | 100% |
+| cipher | Build char map → iterate all Wonderland words | 100% |
+| bit_manipulation | Per-bit function discovery (direct/NOT/XOR/majority/choice/etc.) | 85.1% |
+| equation_numeric_deduce | 32 operators, two groups, handle reversed operands | 90.6% |
+| equation_numeric_guess | Assume absolute difference for unknown operators | 15.4% |
+| cryptarithm_deduce | Detect concat vs reverse-concat only | 8.2% |
+| cryptarithm_guess | Same, assume concat | 6.7% |
+| **TOTAL** | | **87.7% (8333/9500)** |
+
+**Actual LB: 0.85** — gap explained by training-serving misalignment (see below).
+
+### Key Differentiator: Bit Manipulation
+The winner's competitive advantage was solving bit manipulation better than competitors (competitive programming background). Key insight: reduce the "time/space complexity" of the per-bit function search. Their approach: enumerate direct/NOT, then 2-bit combos (XOR/AND/OR/NAND/NOR/XNOR), then 3-bit (majority/minority/choice). Still unsolved: composed operations like `(ROT(2) XOR NOT SHL(3)) OR SHR(1)` — would require base-64 bit representation to stay within token limit.
+
+### Training Platform: Tinker (not HF/Colab)
+- Tinker = proprietary fine-tuning service, ~20 min per run (vs 4h self-hosted)
+- Cost: ~$212 in Tinker + ~$60 Modal + $10 Kaggle/Colab ≈ **$282 total**
+- Trained on LoRA with fused expert weights (different key schema from submission format)
+
+### Training-Serving Misalignment Problem
+Tinker's adapter format differs from competition's expected format in 4 ways:
+1. Key prefix `model` → must be renamed to `backbone`  
+2. Fused expert weights (`experts.w1/w2`) → must unfuse to per-expert `up_proj/down_proj`
+3. Separate `gate_proj` + `x_proj` for Mamba → must merge into single `in_proj` via **SVD**
+4. `lm_head` LoRA included → keep as-is
+
+The SVD step is **lossy** (only ~75% of singular mass captured) → causes inference failures (no `\boxed{}`, token repetition, wrong template). This is the primary gap between 0.877 target and 0.85 actual.
+
+### Iteration Loop
+1. Write/update CoT generation code (with Claude Code)
+2. Generate completion traces, diff before/after
+3. Send to Tinker for fine-tuning (~$10–20/run)
+4. **Inspect min-logprob per trace** — flag tokens below 0.69 nats
+5. Fix the CoT for those tokens; repeat
+6. Convert adapter, submit to Kaggle, check LB
+
+### What We Could Adopt
+- **Min-logprob as diagnostic metric**: after any SFT run, inspect `min(log p(y_t|x,y<t))` per trace — tokens below 0.69 will likely fail at greedy decode. More informative than loss curve alone.
+- **Deterministic CoT generation by code**: our solvers in the notebook already do this; winner confirms this is the right approach
+- **Bit manipulation**: our current solver handles direct/NOT and 2-bit ops. Winner adds 3-bit ops (majority/choice) — worth extending.
+- **Equation transformer**: winner uses 32 operators in two priority groups + handles reversed operands — our current solver is simpler
+- **No RL needed** if CoT is deterministic and high-quality — confirms SSD/GRPO may not be the primary lever
+- **Held-out synthetic validation**: generate new valid problems from scratch for uncontaminated eval (winner's regret: not doing this)
+
+### Improvements to Reach 0.877
+1. Fix training-serving misalignment (post-fine-tune after SVD, or train at rank 16 and upsample losslessly)
+2. Work with tokens directly instead of text (eliminates half of tokenization-related issues)
+3. Fix base model's text→character conversion weakness
+4. Scale with synthetic data generation for more training diversity
+5. Better bit manipulation traces (base-64 encoding for complex composed ops)
 4. Added `completions/clipped_ratio` and `completions/mean_length` to GRPO logging
